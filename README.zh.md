@@ -157,8 +157,10 @@ src/wayland/protocols_generated.ts  由 tools/gen_wayland_protocols.ts 从 glfw/
   scale（输出缩放）， 使 `wl_shm` 缓冲和 GPU swapchain
   都按物理分辨率解释；`framebufferSize` 向应用报告物理像素大小。
 - **呈现**：`Canvas.present()` 在 X11 上走 `XPutImage`，在 Wayland 上走 `wl_shm`
-  缓冲池（memfd + mmap）； Wayland 下 `events()` 的 `Draw` 事件按 frame callback
-  节流（与显示器刷新率同步），X11 下约为 60Hz。
+  缓冲池：共用一个
+  memfd/mmap，按偏移切分缓冲区并回收已释放的空间，最近用过的尺寸也会保留复用，
+  因此改变窗口大小时不必为每个尺寸新建共享内存； Wayland 下 `events()` 的 `Draw`
+  事件按 frame callback 节流（与显示器刷新率同步），X11 下约为 60Hz。
 - **键盘**：键码表直接从 GLFW 生成（evdev → `Key`）；Wayland 用 xkbcommon
   处理键位映射、修饰键和按键重复； X11 通过
   XIM（`Xutf8LookupString`）获取文本输入，并开启 detectable auto-repeat。

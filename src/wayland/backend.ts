@@ -119,54 +119,156 @@ const CURSOR_NAMES: Record<string, string[]> = {
 
 // --- Shared memory buffers -----------------------------------------------------
 
+/**
+ * One memfd + mmap shared with the compositor through a single wl_shm_pool.
+ * Buffers are carved out of it by offset; the space of a released buffer is
+ * recycled. This avoids a memfd/ftruncate/mmap/munmap cycle for every new
+ * window size while resizing.
+ */
+class ShmPool {
+  readonly shm: Proxy;
+  readonly fd: number;
+  #ptr: Deno.PointerObject | null = null;
+  #pixels = new Uint32Array(0);
+  #mappings: { ptr: Deno.PointerObject; size: number }[] = [];
+  #pool: Proxy | null = null;
+  #capacity = 0;
+  #used = 0;
+  #free: { offset: number; size: number }[] = [];
+
+  constructor(shm: Proxy) {
+    this.shm = shm;
+    this.fd = libc.symbols.memfd_create(cstr("mullion-shm"), MFD_CLOEXEC);
+    if (this.fd < 0) throw new Error("Wayland: memfd_create failed");
+    this.#grow(1 << 20);
+    this.#pool = shm.request("create_pool", [this.fd, this.#capacity])!;
+  }
+
+  #grow(minCapacity: number) {
+    let cap = Math.max(this.#capacity, 1 << 16);
+    while (cap < minCapacity) cap *= 2;
+    if (libc.symbols.ftruncate(this.fd, BigInt(cap)) < 0) {
+      throw new Error("Wayland: ftruncate failed");
+    }
+    const ptr = libc.symbols.mmap(
+      null,
+      BigInt(cap),
+      PROT_READ | PROT_WRITE,
+      MAP_SHARED,
+      this.fd,
+      0n,
+    );
+    if (!ptr || Deno.UnsafePointer.value(ptr) === -1n) {
+      throw new Error("Wayland: mmap failed");
+    }
+    // Keep previous mappings alive: existing Uint32Array views point into them.
+    this.#mappings.push({ ptr: ptr as Deno.PointerObject, size: cap });
+    this.#ptr = ptr as Deno.PointerObject;
+    this.#pixels = new Uint32Array(
+      Deno.UnsafePointerView.getArrayBuffer(this.#ptr, cap),
+    );
+    this.#capacity = cap;
+    this.#pool?.request("resize", [cap]);
+  }
+
+  get pixels(): Uint32Array {
+    return this.#pixels;
+  }
+
+  createBuffer(
+    offset: number,
+    width: number,
+    height: number,
+    stride: number,
+    format: number,
+  ): Proxy {
+    return this.#pool!.request("create_buffer", [
+      offset,
+      width,
+      height,
+      stride,
+      format,
+    ])!;
+  }
+
+  /** Reserves `size` bytes (16-byte aligned), growing the pool if needed. */
+  alloc(size: number): number {
+    size = (size + 15) & ~15;
+    for (let i = 0; i < this.#free.length; i++) {
+      const f = this.#free[i];
+      if (f.size >= size) {
+        if (f.size - size >= 16) {
+          f.offset += size;
+          f.size -= size;
+        } else {
+          this.#free.splice(i, 1);
+        }
+        return f.offset;
+      }
+    }
+    if (this.#used + size > this.#capacity) {
+      this.#grow(this.#used + size);
+    }
+    const offset = this.#used;
+    this.#used += size;
+    return offset;
+  }
+
+  free(offset: number, size: number) {
+    size = (size + 15) & ~15;
+    this.#free.push({ offset, size });
+    this.#free.sort((a, b) => a.offset - b.offset);
+    const merged: { offset: number; size: number }[] = [];
+    for (const f of this.#free) {
+      const last = merged[merged.length - 1];
+      if (last && last.offset + last.size === f.offset) last.size += f.size;
+      else merged.push({ ...f });
+    }
+    this.#free = merged;
+  }
+
+  destroy() {
+    this.#pool?.request("destroy");
+    libc.symbols.close(this.fd);
+    for (const m of this.#mappings) {
+      libc.symbols.munmap(m.ptr, BigInt(m.size));
+    }
+    this.#mappings = [];
+    this.#ptr = null;
+  }
+}
+
 class ShmBuffer {
   readonly buffer: Proxy;
   readonly pixels: Uint32Array;
   readonly width: number;
   readonly height: number;
   busy = false;
-  #ptr: Deno.PointerObject;
-  #size: number;
   /** Destroy the buffer as soon as the compositor releases it. */
   retire = false;
+  #shmPool: ShmPool;
+  #offset: number;
+  #size: number;
 
-  constructor(shm: Proxy, width: number, height: number, format: number) {
+  constructor(pool: ShmPool, width: number, height: number, format: number) {
+    this.#shmPool = pool;
     this.width = width;
     this.height = height;
     const stride = width * 4;
     this.#size = stride * height;
-    const fd = libc.symbols.memfd_create(cstr("mullion-shm"), MFD_CLOEXEC);
-    if (fd < 0) throw new Error("Wayland: memfd_create failed");
-    if (libc.symbols.ftruncate(fd, BigInt(this.#size)) < 0) {
-      libc.symbols.close(fd);
-      throw new Error("Wayland: ftruncate failed");
-    }
-    const ptr = libc.symbols.mmap(
-      null,
-      BigInt(this.#size),
-      PROT_READ | PROT_WRITE,
-      MAP_SHARED,
-      fd,
-      0n,
+    this.#offset = pool.alloc(this.#size);
+    // pool.pixels covers the whole mapping; slice by offset
+    this.pixels = pool.pixels.subarray(
+      this.#offset >>> 2,
+      (this.#offset + width * height * 4) >>> 2,
     );
-    if (!ptr || Deno.UnsafePointer.value(ptr) === -1n) {
-      libc.symbols.close(fd);
-      throw new Error("Wayland: mmap failed");
-    }
-    this.#ptr = ptr;
-    this.pixels = new Uint32Array(
-      Deno.UnsafePointerView.getArrayBuffer(ptr, this.#size),
-    );
-    const pool = shm.request("create_pool", [fd, this.#size])!;
-    this.buffer = pool.request("create_buffer", [
-      0,
+    this.buffer = pool.createBuffer(
+      this.#offset,
       width,
       height,
       stride,
       format,
-    ])!;
-    pool.request("destroy");
-    libc.symbols.close(fd);
+    );
     this.buffer.on({
       release: () => {
         this.busy = false;
@@ -178,30 +280,51 @@ class ShmBuffer {
   destroy() {
     if (this.buffer.destroyed) return;
     this.buffer.request("destroy");
-    libc.symbols.munmap(this.#ptr, BigInt(this.#size));
+    this.#shmPool.free(this.#offset, this.#size);
   }
 }
 
-/** A small pool of buffers of a given size for one surface. */
+/**
+ * Buffers of a surface, carved from one shared ShmPool.
+ *
+ * Buffers are reused when their size comes back (resizing tends to
+ * oscillate while dragging a window edge). Busy buffers of a stale size are
+ * retired as soon as the compositor releases them; idle stale buffers are
+ * kept up to {@link BufferPool.MAX_RETAINED} so they can be reused later.
+ */
 class BufferPool {
   #buffers: ShmBuffer[] = [];
-  constructor(private shm: Proxy, private format: number) {}
+  static MAX_RETAINED = 8;
+
+  constructor(private shmPool: ShmPool, private format: number) {}
 
   acquire(width: number, height: number): ShmBuffer {
-    for (const b of this.#buffers) {
-      if (b.width !== width || b.height !== height) {
-        if (b.busy) b.retire = true;
-        else b.destroy();
-      }
-    }
-    this.#buffers = this.#buffers.filter((b) =>
-      !b.retire && !b.buffer.destroyed
+    this.#buffers = this.#buffers.filter((b) => !b.buffer.destroyed || b.busy);
+    let buf = this.#buffers.find((b) =>
+      !b.busy && !b.retire && b.width === width && b.height === height
     );
-    let buf = this.#buffers.find((b) => !b.busy);
     if (!buf) {
-      buf = new ShmBuffer(this.shm, width, height, this.format);
+      // Outdated buffers: retire busy ones, drop idle ones beyond the cap.
+      let idleStale = 0;
+      for (const b of this.#buffers) {
+        if (b.width === width && b.height === height) continue;
+        if (b.busy) {
+          b.retire = true;
+        } else {
+          idleStale++;
+        }
+      }
+      for (const b of this.#buffers) {
+        if (idleStale <= BufferPool.MAX_RETAINED) break;
+        if (!b.busy && (b.width !== width || b.height !== height)) {
+          b.destroy();
+          idleStale--;
+        }
+      }
+      buf = new ShmBuffer(this.shmPool, width, height, this.format);
       this.#buffers.push(buf);
     }
+    buf.retire = false;
     buf.busy = true;
     return buf;
   }
@@ -304,7 +427,7 @@ class WaylandWindow implements NativeWindow {
     this.#title = config.title;
     this.#wantDecorations = config.decorated && !config.fullscreen;
     this.#scaleFramebuffer = config.scaleFramebuffer;
-    this.#pool = new BufferPool(b.shm, WL_SHM_FORMAT_XRGB8888);
+    this.#pool = new BufferPool(b.shmPool!, WL_SHM_FORMAT_XRGB8888);
 
     this.surface = b.compositor.request("create_surface")!;
     this.surface.data = this;
@@ -689,7 +812,7 @@ class WaylandWindow implements NativeWindow {
       return {
         surface,
         subsurface,
-        pool: new BufferPool(b.shm, WL_SHM_FORMAT_ARGB8888),
+        pool: new BufferPool(b.shmPool!, WL_SHM_FORMAT_ARGB8888),
       };
     };
     this.#fallback = {
@@ -1101,6 +1224,7 @@ export class WaylandBackend implements Backend {
   readonly conn: Connection;
   readonly windows = new Set<WaylandWindow>();
   readonly outputScales = new Map<Proxy, number>();
+  shmPool: ShmPool | null = null;
   compositor!: Proxy;
   subcompositor: Proxy | null = null;
   shm!: Proxy;
@@ -1145,6 +1269,7 @@ export class WaylandBackend implements Backend {
     if (!this.shm) {
       throw new Error("Wayland: Failed to find wl_shm in your compositor");
     }
+    if (this.shm) this.shmPool = new ShmPool(this.shm);
     if (!this.compositor) {
       throw new Error(
         "Wayland: Failed to find wl_compositor in your compositor",
@@ -1542,6 +1667,8 @@ export class WaylandBackend implements Backend {
     }
     this.#keymap?.destroy();
     this.conn.flush();
+    this.shmPool?.destroy();
+    this.shmPool = null;
     if (this.libdecor) {
       this.libdecor.destroy();
       this.libdecor = null;
