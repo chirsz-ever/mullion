@@ -413,6 +413,7 @@ export class Connection {
   dispatchPending(): number {
     const n = wl.wl_display_dispatch_pending(this.display);
     this.#rethrow();
+    if (n < 0) this.#checkError();
     return n;
   }
 

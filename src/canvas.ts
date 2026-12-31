@@ -32,7 +32,7 @@ export class Canvas {
     this.#sync();
   }
 
-  #sync() {
+  #sync(preserve = true) {
     const fb = this.#native.framebufferSize;
     const scale = this.#native.scale;
     if (
@@ -46,25 +46,21 @@ export class Canvas {
     const need = nw * nh;
     const rows = Math.min(oh, nh), cols = Math.min(ow, nw);
 
-    let view: Uint32Array<ArrayBufferLike>;
     if (this.#backing.length < need) {
-      // Grow geometrically so continuous resizing rarely reallocates
-      const grown = new Uint32Array(
+      this.#backing = new Uint32Array(
         Math.max(need, this.#backing.length * 2, 65536),
       );
-      this.#backing = grown;
-      view = grown.subarray(0, need);
-      // Keep previous contents where possible
-      for (let y = 0; y < rows; y++) {
+    }
+    const view = this.#backing.subarray(0, need);
+    if (preserve) {
+      // Copy expanding rows backwards when the old and new views overlap.
+      const backwards = old.buffer === view.buffer && nw > ow;
+      for (let row = 0; row < rows; row++) {
+        const y = backwards ? rows - 1 - row : row;
         view.set(old.subarray(y * ow, y * ow + cols), y * nw);
       }
-    } else {
-      view = this.#backing.subarray(0, need);
-      // Rows move within the same backing store; TypedArray.set handles
-      // overlapping regions as if the source were copied first.
-      for (let y = 0; y < rows; y++) {
-        view.set(old.subarray(y * ow, y * ow + cols), y * nw);
-      }
+      for (let y = 0; y < rows; y++) view.fill(0, y * nw + cols, (y + 1) * nw);
+      view.fill(0, rows * nw);
     }
     this.#pixels = view;
     this.#width = nw;
@@ -108,7 +104,7 @@ export class Canvas {
 
   /** Clear the whole canvas with the drawing color. */
   clear() {
-    this.#sync();
+    this.#sync(false);
     this.#pixels.fill(this.#color);
   }
 

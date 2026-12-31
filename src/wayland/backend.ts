@@ -30,7 +30,7 @@ import {
   waitReadable,
   Waker,
 } from "../ffi/native.ts";
-import { type Arg, Connection, type Proxy } from "./client.ts";
+import { type Arg, Connection, iface, type Proxy } from "./client.ts";
 import {
   Libdecor,
   LIBDECOR_ACTION_RESIZE,
@@ -125,6 +125,8 @@ const CURSOR_NAMES: Record<string, string[]> = {
  * recycled. This avoids a memfd/ftruncate/mmap/munmap cycle for every new
  * window size while resizing.
  */
+const MAX_SHM_POOL_SIZE = 0x7ffffff0;
+
 class ShmPool {
   readonly shm: Proxy;
   readonly fd: number;
@@ -146,7 +148,12 @@ class ShmPool {
 
   #grow(minCapacity: number) {
     let cap = Math.max(this.#capacity, 1 << 16);
-    while (cap < minCapacity) cap *= 2;
+    if (minCapacity > MAX_SHM_POOL_SIZE) {
+      throw new RangeError(
+        "Wayland: shared memory pool exceeds protocol size limit",
+      );
+    }
+    while (cap < minCapacity) cap = Math.min(cap * 2, MAX_SHM_POOL_SIZE);
     if (libc.symbols.ftruncate(this.fd, BigInt(cap)) < 0) {
       throw new Error("Wayland: ftruncate failed");
     }
@@ -193,7 +200,7 @@ class ShmPool {
 
   /** Reserves `size` bytes (16-byte aligned), growing the pool if needed. */
   alloc(size: number): number {
-    size = (size + 15) & ~15;
+    size = Math.ceil(size / 16) * 16;
     for (let i = 0; i < this.#free.length; i++) {
       const f = this.#free[i];
       if (f.size >= size) {
@@ -216,7 +223,7 @@ class ShmPool {
   }
 
   free(offset: number, size: number) {
-    size = (size + 15) & ~15;
+    size = Math.ceil(size / 16) * 16;
     this.#free.push({ offset, size });
     this.#free.sort((a, b) => a.offset - b.offset);
     const merged: { offset: number; size: number }[] = [];
@@ -224,6 +231,11 @@ class ShmPool {
       const last = merged[merged.length - 1];
       if (last && last.offset + last.size === f.offset) last.size += f.size;
       else merged.push({ ...f });
+    }
+    const tail = merged.at(-1);
+    if (tail && tail.offset + tail.size === this.#used) {
+      this.#used = tail.offset;
+      merged.pop();
     }
     this.#free = merged;
   }
@@ -378,6 +390,14 @@ class WaylandWindow implements NativeWindow {
   #wantDecorations: boolean;
   /** libdecor frame when libdecor draws the decorations, else null. */
   #libdecorFrame: Deno.PointerObject | null = null;
+  /** libdecor's xdg_surface, used to ack configures on the fast resize path. */
+  #decoXdgSurface: Proxy | null = null;
+  /** Content size the libdecor decorations still have to be redrawn for. */
+  #decoPending: [number, number] | null = null;
+  /** Top border (title bar) height in logical units, used for window geometry. */
+  #decoTop = 0;
+  /** Timestamp of the last libdecor decoration redraw (throttled to ~60Hz). */
+  #decoLastFlush = 0;
   #scaleFramebuffer: boolean;
   #pendingDeco = {
     width: 0,
@@ -466,7 +486,10 @@ class WaylandWindow implements NativeWindow {
       const frame = b.libdecor.createFrame(this.surface, {
         configure: (_frame, configPtr) => this.#libdecorConfigure(configPtr),
         close: () => this.#sink({ type: EventType.Close }),
-        commit: () => this.surface.request("commit"),
+        commit: () => {
+          this.surface.request("commit");
+          this.#b.conn.flush();
+        },
       });
       if (frame) {
         this.#libdecorFrame = frame;
@@ -511,6 +534,8 @@ class WaylandWindow implements NativeWindow {
         d.libdecor_frame_map(frame);
         // Roundtrip creates the xdg-shell objects and delivers the first configure
         b.conn.roundtrip();
+        const xdg = d.libdecor_frame_get_xdg_surface(frame);
+        if (xdg) this.#decoXdgSurface = b.conn.wrap(xdg, iface("xdg_surface"));
         return;
       }
     }
@@ -613,9 +638,48 @@ class WaylandWindow implements NativeWindow {
       h = this.#height;
     }
 
+    // Fast path for an interactive resize: libdecor's plugins redraw the
+    // whole decoration (title bar + shadow, several ms at scale 2) on every
+    // libdecor_frame_commit. Instead of doing that synchronously for each
+    // configure event, ack the configure right away and coalesce the
+    // decoration redraw into the next presented frame.
+    const stateChanged = this.#fullscreen !== this.#pendingDeco.fullscreen ||
+      this.#maximized !== this.#pendingDeco.maximized ||
+      this.#activated !== this.#pendingDeco.activated;
+    const decoVisible = d.libdecor_frame_is_visible(frame) === 1;
+    if (
+      config !== null && this.#configured && this.#visible && !stateChanged &&
+      this.#wantDecorations === decoVisible && this.#decoXdgSurface !== null
+    ) {
+      const serial = new Deno.UnsafePointerView(config).getUint32(0);
+      this.#decoXdgSurface.request("ack_configure", [serial]);
+      w = Math.max(w, 1);
+      h = Math.max(h, 1);
+      // Keep the compositor's window geometry in sync right away so the
+      // window resizes smoothly; the decoration redraw (the expensive part)
+      // is coalesced and done once per presented frame in #flushDeco().
+      this.#decoXdgSurface.request("set_window_geometry", [
+        0,
+        -this.#decoTop,
+        w,
+        h + this.#decoTop,
+      ]);
+      this.#decoPending = [w, h];
+      if (w !== this.#width || h !== this.#height) {
+        this.#width = w;
+        this.#height = h;
+        this.#emitResize();
+        this.#redrawPending = true;
+        this.#sink({ type: EventType.Refresh });
+      }
+      return;
+    }
+
     const state = d.libdecor_state_new(w, h);
     d.libdecor_frame_commit(frame, state, config);
     d.libdecor_state_free(state);
+    this.#decoPending = null;
+    this.#measureDecoToplevel();
 
     // NOTE: Frame visibility must only be set after a frame state has been committed
     const visible = d.libdecor_frame_is_visible(frame) === 1;
@@ -688,10 +752,10 @@ class WaylandWindow implements NativeWindow {
     }
     this.#paintDecorations();
     this.#emitResize();
-    this.#redrawPending = true;
   }
 
   #emitResize() {
+    this.#redrawPending = true;
     const fb = this.framebufferSize;
     this.#sink({
       type: EventType.Resize,
@@ -731,10 +795,7 @@ class WaylandWindow implements NativeWindow {
       this.#height = height;
       this.#paintDecorations();
       this.#emitResize();
-      if (this.#visible) {
-        this.#redrawPending = true;
-        this.#sink({ type: EventType.Refresh });
-      }
+      if (this.#visible) this.#sink({ type: EventType.Refresh });
     }
 
     if (!this.#visible) {
@@ -780,7 +841,14 @@ class WaylandWindow implements NativeWindow {
    * this callback is what paces the event loop to the compositor.
    */
   beginFrame() {
-    if (!this.#configured || this.#frameCallback) return;
+    this.#redrawPending = false;
+    this.#flushDeco();
+    if (!this.#configured) return;
+    if (this.#frameCallback) {
+      // Retry slowly if an occluded surface stops receiving callbacks.
+      this.#frameRequestedAt = performance.now();
+      return;
+    }
     this.#requestFrame();
     this.#b.conn.flush();
   }
@@ -792,9 +860,50 @@ class WaylandWindow implements NativeWindow {
     } else {
       this.surface.request("damage", [0, 0, this.#width, this.#height]);
     }
+    this.#flushDeco();
     this.#requestFrame();
     this.surface.request("commit");
     this.#attached = true;
+    this.#b.conn.flush();
+  }
+
+  /** Reads the title bar height so window geometry can be set without libdecor. */
+  #measureDecoToplevel() {
+    const frame = this.#libdecorFrame;
+    if (!frame) return;
+    const x = new Int32Array(1), y = new Int32Array(1);
+    this.#b.libdecor!.sym.libdecor_frame_translate_coordinate(
+      frame,
+      0,
+      0,
+      Deno.UnsafePointer.of(x)!,
+      Deno.UnsafePointer.of(y)!,
+    );
+    this.#decoTop = y[0];
+  }
+
+  /**
+   * Redraws libdecor's decorations for the latest coalesced configure. Called
+   * once per presented frame (before the surface commit), so a burst of
+   * configure events is answered in a single frame.
+   */
+  #flushDeco() {
+    const pending = this.#decoPending;
+    const frame = this.#libdecorFrame;
+    if (!pending || !frame) return;
+    // libdecor's plugins redraw the title bar and shadow synchronously in C
+    // (~9ms at scale 2). Redrawing on every frame of a 240Hz resize would
+    // stall the content frames too, so decorations are refreshed at most
+    // every ~14ms while the content keeps following at the full rate.
+    const now = performance.now();
+    if (now - this.#decoLastFlush < 14) return;
+    this.#decoLastFlush = now;
+    this.#decoPending = null;
+    const d = this.#b.libdecor!.sym;
+    const state = d.libdecor_state_new(pending[0], pending[1]);
+    d.libdecor_frame_commit(frame, state, null);
+    d.libdecor_state_free(state);
+    this.surface.request("commit");
     this.#b.conn.flush();
   }
 
@@ -1093,15 +1202,23 @@ class WaylandWindow implements NativeWindow {
     this.#width = width;
     this.#height = height;
     if (!this.#resizable) this.#updateSizeLimits();
+    // Coalesce libdecor decoration redraws while resizing (see
+    // #libdecorConfigure and #flushDeco).
     if (this.#libdecorFrame) {
-      const d = this.#b.libdecor!.sym;
-      const state = d.libdecor_state_new(width, height);
-      d.libdecor_frame_commit(this.#libdecorFrame, state, null);
-      d.libdecor_state_free(state);
+      this.#decoXdgSurface?.request("set_window_geometry", [
+        0,
+        -this.#decoTop,
+        width,
+        height + this.#decoTop,
+      ]);
+      this.#decoPending = [width, height];
+      this.surface.request("commit");
+      this.#b.conn.flush();
     }
     this.#paintDecorations();
     this.#emitResize();
     this.#sink({ type: EventType.Refresh });
+    this.#b.postEmptyEvent();
   }
 
   setPosition(_x: number, _y: number) {
@@ -1190,15 +1307,14 @@ class WaylandWindow implements NativeWindow {
 
   /** Milliseconds until a new frame should be drawn (frame callback pacing). */
   frameDelay(): number {
-    if (this.#redrawPending) {
-      // Compositor-driven damage (resize, scale change): draw right away
-      this.#redrawPending = false;
-      return 0;
+    // While a frame callback is pending the previous frame has not been
+    // presented yet. Submitting another buffer now would allocate a new
+    // shm buffer for every configure event (the compositor cannot release
+    // them faster than we would create them), so wait for the callback.
+    if (this.#frameCallback) {
+      return Math.max(0, 1000 - (performance.now() - this.#frameRequestedAt));
     }
-    if (!this.#frameCallback) return 0;
-    // Hidden or minimized windows may never get a frame callback; poll slowly.
-    const waited = performance.now() - this.#frameRequestedAt;
-    return Math.max(0, 1000 - waited);
+    return 0;
   }
 
   present(pixels: Uint32Array, width: number, height: number) {
@@ -1239,6 +1355,8 @@ class WaylandWindow implements NativeWindow {
     this.#destroyFallbackDecorations();
     this.#frameCallback?.destroyProxy();
     this.#decoration?.request("destroy");
+    this.#decoPending = null;
+    this.#decoXdgSurface = null;
     if (this.#libdecorFrame) {
       const d = this.#b.libdecor?.sym;
       d?.libdecor_frame_unref(this.#libdecorFrame);

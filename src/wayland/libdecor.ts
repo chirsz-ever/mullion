@@ -4,7 +4,7 @@
  * xdg-decoration, following glfw/src/wl_window.c (createLibdecorFrame and
  * libdecorFrameHandleConfigure).
  */
-import { NativeBuffer, ptrValue } from "../ffi/native.ts";
+import { cstr, libc, NativeBuffer, ptrValue } from "../ffi/native.ts";
 import type { Connection, Proxy } from "./client.ts";
 
 const P = "pointer" as const;
@@ -38,6 +38,11 @@ const symbols = {
   libdecor_frame_set_visibility: { parameters: [P, "i32"], result: "void" },
   libdecor_frame_is_visible: { parameters: [P], result: "i32" },
   libdecor_frame_close: { parameters: [P], result: "void" },
+  libdecor_frame_get_xdg_surface: { parameters: [P], result: P },
+  libdecor_frame_translate_coordinate: {
+    parameters: [P, "i32", "i32", P, P],
+    result: "void",
+  },
   libdecor_configuration_get_content_size: {
     parameters: [P, P, P, P],
     result: "i32",
@@ -131,12 +136,12 @@ function pluginDirHasGtk(): boolean {
       `${d}/libdecor/plugins-1`
     ),
   );
+  // Use access(2) through FFI rather than Deno.statSync: checking the file
+  // with the JS API would require --allow-read, which FFI based apps do not
+  // necessarily have.
   for (const dir of candidates) {
-    try {
-      Deno.statSync(`${dir}/libdecor-gtk.so`);
+    if (libc.symbols.access(cstr(`${dir}/libdecor-gtk.so`), 0) === 0) {
       return true;
-    } catch {
-      // keep looking
     }
   }
   return false;

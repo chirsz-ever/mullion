@@ -29,6 +29,7 @@ export const libc = Deno.dlopen(
     close: { parameters: ["i32"], result: "i32" },
     calloc: { parameters: ["usize", "usize"], result: "pointer" },
     free: { parameters: ["pointer"], result: "void" },
+    access: { parameters: ["buffer", "i32"], result: "i32" },
     dlopen: { parameters: ["buffer", "i32"], result: "pointer" },
     dlsym: { parameters: ["pointer", "buffer"], result: "pointer" },
   } as const,
