@@ -334,8 +334,6 @@ export class Window extends EventTarget {
       }
       lastDraw = performance.now();
       yield { type: EventType.Draw, windowId: this.id };
-      // Let timers and other async work run between frames.
-      await new Promise((r) => setTimeout(r, 0));
     }
   }
 

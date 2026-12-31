@@ -411,6 +411,13 @@ class WaylandWindow implements NativeWindow {
   #pressed: Hover = null;
   #frameCallback: Proxy | null = null;
   #frameRequestedAt = 0;
+  /**
+   * Set when the compositor changes the window size/scale or asks for a
+   * redraw (configure, damage). The next frame is then drawn at once instead
+   * of waiting for the previous frame callback, so that a resize is
+   * answered with a new buffer as soon as possible.
+   */
+  #redrawPending = false;
   focused = false;
   cursorX = 0;
   cursorY = 0;
@@ -640,6 +647,7 @@ class WaylandWindow implements NativeWindow {
       damaged = true;
     }
     if (damaged) {
+      this.#redrawPending = true;
       if (!this.#attached) this.#presentBlank();
       this.#sink({ type: EventType.Refresh });
     } else {
@@ -679,6 +687,7 @@ class WaylandWindow implements NativeWindow {
     }
     this.#paintDecorations();
     this.#emitResize();
+    this.#redrawPending = true;
   }
 
   #emitResize() {
@@ -721,7 +730,10 @@ class WaylandWindow implements NativeWindow {
       this.#height = height;
       this.#paintDecorations();
       this.#emitResize();
-      if (this.#visible) this.#sink({ type: EventType.Refresh });
+      if (this.#visible) {
+        this.#redrawPending = true;
+        this.#sink({ type: EventType.Refresh });
+      }
     }
 
     if (!this.#visible) {
@@ -733,6 +745,7 @@ class WaylandWindow implements NativeWindow {
         // Map the window right away with a blank frame so it shows up even
         // when the application has not drawn anything yet.
         if (!this.#attached) this.#presentBlank();
+        this.#redrawPending = true;
         this.#sink({ type: EventType.Refresh });
       }
     }
@@ -1161,6 +1174,11 @@ class WaylandWindow implements NativeWindow {
 
   /** Milliseconds until a new frame should be drawn (frame callback pacing). */
   frameDelay(): number {
+    if (this.#redrawPending) {
+      // Compositor-driven damage (resize, scale change): draw right away
+      this.#redrawPending = false;
+      return 0;
+    }
     if (!this.#frameCallback) return 0;
     // Hidden or minimized windows may never get a frame callback; poll slowly.
     const waited = performance.now() - this.#frameRequestedAt;
