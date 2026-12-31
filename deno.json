@@ -1,0 +1,15 @@
+{
+  "name": "mullion",
+  "version": "0.1.0",
+  "exports": "./mod.ts",
+  "tasks": {
+    "check": "deno check mod.ts examples/*.ts",
+    "hello": "deno run --allow-ffi --allow-env examples/hello.ts",
+    "events": "deno run --allow-ffi --allow-env examples/events.ts",
+    "paint": "deno run --allow-ffi --allow-env examples/paint.ts",
+    "webgpu": "deno run --allow-ffi --allow-env --unstable-webgpu examples/webgpu.ts",
+    "gen": "deno run --allow-read --allow-write tools/gen_keys.ts && deno run --allow-read --allow-write tools/gen_wayland_protocols.ts"
+  },
+  "fmt": { "exclude": ["src/wayland/protocols_generated.ts"] },
+  "lint": { "exclude": ["src/wayland/protocols_generated.ts"] }
+}
