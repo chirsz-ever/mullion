@@ -61,7 +61,7 @@ await mainloop(() => {/* 每帧绘制 */});
 X11。 可以用环境变量强制指定：
 
 ```bash
-DENO_WINDOW_BACKEND=x11 deno run --allow-ffi --allow-env examples/events.ts
+MULLION_BACKEND=x11 deno run --allow-ffi --allow-env examples/events.ts
 ```
 
 ## API 概览

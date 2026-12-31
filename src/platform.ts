@@ -2,7 +2,7 @@
  * Backend selection, following GLFW's platform selection rules
  * (glfw/src/platform.c, _glfwSelectPlatform):
  *
- * - `DENO_WINDOW_BACKEND=x11|wayland` forces a backend.
+ * - `MULLION_BACKEND=x11|wayland` forces a backend.
  * - Otherwise Wayland is used when `XDG_SESSION_TYPE=wayland` and a
  *   compositor is reachable (`WAYLAND_DISPLAY`), falling back to X11.
  */
@@ -22,7 +22,7 @@ function select(): Backend {
   if (Deno.build.os !== "linux") {
     throw new Error(`mullion: unsupported platform ${Deno.build.os}`);
   }
-  const forced = Deno.env.get("DENO_WINDOW_BACKEND")?.toLowerCase();
+  const forced = Deno.env.get("MULLION_BACKEND")?.toLowerCase();
   if (forced === "x11" || forced === "wayland") return create(forced);
   if (forced) throw new Error(`mullion: unknown backend "${forced}"`);
 

@@ -65,7 +65,7 @@ first and X11 is used as a fallback. You can force one with an environment
 variable:
 
 ```bash
-DENO_WINDOW_BACKEND=x11 deno run --allow-ffi --allow-env examples/events.ts
+MULLION_BACKEND=x11 deno run --allow-ffi --allow-env examples/events.ts
 ```
 
 ## API overview

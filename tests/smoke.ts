@@ -1,5 +1,5 @@
 // Opens a window for ~2s, animates the canvas and reports what happened.
-// DENO_WINDOW_BACKEND=x11|wayland deno run --allow-ffi --allow-env tests/smoke.ts
+// MULLION_BACKEND=x11|wayland deno run --allow-ffi --allow-env tests/smoke.ts
 import { EventType, WindowBuilder } from "../mod.ts";
 
 const window = new WindowBuilder("mullion smoke test", 320, 200).resizable()
