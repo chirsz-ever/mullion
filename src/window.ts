@@ -62,7 +62,7 @@ export class Window extends EventTarget {
   #shouldClose = false;
   /** GPU surface handed out by {@link windowSurface}, if any. */
   #gpuSurface: Deno.UnsafeWindowSurface | null = null;
-  #onGpuResize: (() => void) | null = null;
+  #gpuResizePending = false;
   readonly #scaleFramebuffer: boolean;
 
   /** @internal Use {@link WindowBuilder} or {@link createWindow}. */
@@ -90,7 +90,7 @@ export class Window extends EventTarget {
     if (
       this.#gpuSurface && event.type === EventType.Resize &&
       event.width > 0 && event.height > 0
-    ) this.#onGpuResize?.();
+    ) this.#gpuResizePending = true;
   }
 
   /** Name of the active backend: "x11" or "wayland". */
@@ -276,15 +276,26 @@ export class Window extends EventTarget {
       height,
     });
     this.#gpuSurface = surface;
-    this.#onGpuResize = () => {
-      if (this.#gpuSurface !== surface) return;
-      const fb = this.framebufferSize;
-      if (fb.width > 0 && fb.height > 0) {
-        surface.width = fb.width;
-        surface.height = fb.height;
-      }
-    };
+    this.#gpuResizePending = true;
+    this.#applyGpuResize();
     return surface;
+  }
+
+  /**
+   * Applies a coalesced GPU surface resize. Deno reconfigures the wgpu
+   * swapchain on every width/height setter call, which is expensive during
+   * interactive resizing, so consecutive Resize events are merged and only
+   * applied once per frame.
+   */
+  #applyGpuResize() {
+    if (!this.#gpuResizePending || !this.#gpuSurface) return;
+    this.#gpuResizePending = false;
+    const fb = this.framebufferSize;
+    const surface = this.#gpuSurface;
+    if (fb.width > 0 && fb.height > 0) {
+      if (surface.width !== fb.width) surface.width = fb.width;
+      if (surface.height !== fb.height) surface.height = fb.height;
+    }
   }
 
   /** Typed `addEventListener` (also available on `globalThis`). */
@@ -297,6 +308,7 @@ export class Window extends EventTarget {
 
   /** @internal Drains queued events. */
   takeEvents(): WindowEvent[] {
+    this.#applyGpuResize();
     const q = this.#queue;
     this.#queue = [];
     return q;
@@ -333,6 +345,8 @@ export class Window extends EventTarget {
         if (this.#queue.length) continue;
       }
       lastDraw = performance.now();
+      this.#applyGpuResize();
+      this.#native.beginFrame?.();
       yield { type: EventType.Draw, windowId: this.id };
     }
   }

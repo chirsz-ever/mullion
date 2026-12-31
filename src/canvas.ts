@@ -16,7 +16,10 @@ export class Canvas {
   #width = 0;
   #height = 0;
   #scale = 1;
-  #pixels = new Uint32Array(0);
+  /** Backing store, grown on demand and reused across resizes. */
+  #backing: Uint32Array<ArrayBufferLike> = new Uint32Array(0);
+  /** View of #backing for the current framebuffer size. */
+  #pixels: Uint32Array<ArrayBufferLike> = new Uint32Array(0);
   #color = 0xff000000;
   #r = 0;
   #g = 0;
@@ -33,22 +36,40 @@ export class Canvas {
     const fb = this.#native.framebufferSize;
     const scale = this.#native.scale;
     if (
-      fb.width !== this.#width || fb.height !== this.#height ||
-      scale !== this.#scale
-    ) {
-      const old = this.#pixels, ow = this.#width, oh = this.#height;
-      this.#width = fb.width;
-      this.#height = fb.height;
-      this.#scale = scale;
-      this.#pixels = new Uint32Array(fb.width * fb.height);
+      fb.width === this.#width && fb.height === this.#height &&
+      scale === this.#scale
+    ) return;
+
+    const ow = this.#width, oh = this.#height;
+    const nw = fb.width, nh = fb.height;
+    const old = this.#pixels;
+    const need = nw * nh;
+    const rows = Math.min(oh, nh), cols = Math.min(ow, nw);
+
+    let view: Uint32Array<ArrayBufferLike>;
+    if (this.#backing.length < need) {
+      // Grow geometrically so continuous resizing rarely reallocates
+      const grown = new Uint32Array(
+        Math.max(need, this.#backing.length * 2, 65536),
+      );
+      this.#backing = grown;
+      view = grown.subarray(0, need);
       // Keep previous contents where possible
-      for (let y = 0; y < Math.min(oh, fb.height); y++) {
-        this.#pixels.set(
-          old.subarray(y * ow, y * ow + Math.min(ow, fb.width)),
-          y * fb.width,
-        );
+      for (let y = 0; y < rows; y++) {
+        view.set(old.subarray(y * ow, y * ow + cols), y * nw);
+      }
+    } else {
+      view = this.#backing.subarray(0, need);
+      // Rows move within the same backing store; TypedArray.set handles
+      // overlapping regions as if the source were copied first.
+      for (let y = 0; y < rows; y++) {
+        view.set(old.subarray(y * ow, y * ow + cols), y * nw);
       }
     }
+    this.#pixels = view;
+    this.#width = nw;
+    this.#height = nh;
+    this.#scale = scale;
   }
 
   /** Width of the drawable area in logical units. */

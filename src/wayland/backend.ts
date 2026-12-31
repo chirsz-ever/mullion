@@ -197,13 +197,14 @@ class ShmPool {
     for (let i = 0; i < this.#free.length; i++) {
       const f = this.#free[i];
       if (f.size >= size) {
+        const offset = f.offset;
         if (f.size - size >= 16) {
           f.offset += size;
           f.size -= size;
         } else {
           this.#free.splice(i, 1);
         }
-        return f.offset;
+        return offset;
       }
     }
     if (this.#used + size > this.#capacity) {
@@ -758,6 +759,32 @@ class WaylandWindow implements NativeWindow {
     this.#attach(buf);
   }
 
+  /** Requests a compositor frame callback, unless one is already pending. */
+  #requestFrame() {
+    if (this.#frameCallback) return;
+    this.#frameCallback = this.surface.request("frame")!;
+    this.#frameRequestedAt = performance.now();
+    const cb = this.#frameCallback;
+    cb.on({
+      done: () => {
+        cb.destroyProxy();
+        if (this.#frameCallback === cb) this.#frameCallback = null;
+      },
+    });
+  }
+
+  /**
+   * Called before a Draw event: arms vsync pacing. For canvas windows
+   * present() commits the surface with this callback attached; for GPU
+   * (windowSurface) windows the commit comes from the GPU driver, and
+   * this callback is what paces the event loop to the compositor.
+   */
+  beginFrame() {
+    if (!this.#configured || this.#frameCallback) return;
+    this.#requestFrame();
+    this.#b.conn.flush();
+  }
+
   #attach(buf: ShmBuffer) {
     this.surface.request("attach", [buf.buffer, 0, 0]);
     if (this.surface.version >= 4) {
@@ -765,18 +792,7 @@ class WaylandWindow implements NativeWindow {
     } else {
       this.surface.request("damage", [0, 0, this.#width, this.#height]);
     }
-    if (!this.#frameCallback) {
-      this.#frameCallback = this.surface.request("frame")!;
-      this.#frameRequestedAt = performance.now();
-      const cb = this.#frameCallback;
-      cb.on({
-        done: () => {
-          cb.destroyProxy();
-          if (this.#frameCallback === cb) this.#frameCallback = null;
-          this.#b.postEmptyEvent();
-        },
-      });
-    }
+    this.#requestFrame();
     this.surface.request("commit");
     this.#attached = true;
     this.#b.conn.flush();
@@ -1192,8 +1208,11 @@ class WaylandWindow implements NativeWindow {
     const bw = width - (width % s), bh = height - (height % s);
     if (bw <= 0 || bh <= 0) return;
     const buf = this.#pool.acquire(bw, bh);
-    if (bw === width) buf.pixels.set(pixels.subarray(0, bw * bh));
-    else {
+    if (bw === width && pixels.length === bw * bh) {
+      buf.pixels.set(pixels);
+    } else if (bw === width) {
+      buf.pixels.set(pixels.subarray(0, bw * bh));
+    } else {
       for (let y = 0; y < bh; y++) {
         buf.pixels.set(pixels.subarray(y * width, y * width + bw), y * bw);
       }

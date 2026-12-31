@@ -75,6 +75,14 @@ export interface NativeWindow {
    */
   present(pixels: Uint32Array, width: number, height: number): void;
 
+  /**
+   * Called right before a `Draw` event is delivered. Lets the backend
+   * register vsync pacing (e.g. a wl_surface frame callback) before the
+   * application commits its frame, whether it presents through this
+   * library or through an external GPU surface.
+   */
+  beginFrame?(): void;
+
   /** Raw handles for `Deno.UnsafeWindowSurface` (WebGPU). */
   rawHandles(): {
     system: "x11" | "wayland";

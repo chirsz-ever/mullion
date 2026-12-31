@@ -49,7 +49,8 @@ for await (const e of window.events()) {
         `resize: ${e.width}x${e.height} logical, ${e.framebufferWidth}x${e.framebufferHeight} px, scale ${window.scale}`,
       );
     }
-    configure();
+    // surface.width/height are updated automatically; just reconfigure the
+    // canvas context when the size actually changed.
   }
   if (e.type === EventType.Draw) {
     const encoder = device.createCommandEncoder();
